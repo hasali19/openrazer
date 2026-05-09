@@ -36,6 +36,12 @@ static int razer_get_report(struct usb_device *usb_dev, struct razer_report *req
         return razer_get_usb_response(usb_dev, 0x00, request, 0x00, response, RAZER_NEW_DEVICE_WAIT_MIN_US, RAZER_NEW_DEVICE_WAIT_MAX_US);
         break;
 
+    case USB_DEVICE_ID_RAZER_MOUSE_DOCK_PRO:
+        /* Mouse passthrough commands (transaction_id 0x1F) need the longer wait */
+        if (request->transaction_id.id == 0x1F)
+            return razer_get_usb_response(usb_dev, 0x00, request, 0x00, response, RAZER_NEW_DEVICE_WAIT_MIN_US, RAZER_NEW_DEVICE_WAIT_MAX_US);
+        return razer_get_usb_response(usb_dev, 0x00, request, 0x00, response, RAZER_ACCESSORY_WAIT_MIN_US, RAZER_ACCESSORY_WAIT_MAX_US);
+
     default:
         return razer_get_usb_response(usb_dev, 0x00, request, 0x00, response, RAZER_ACCESSORY_WAIT_MIN_US, RAZER_ACCESSORY_WAIT_MAX_US);
     }
@@ -2192,6 +2198,717 @@ static ssize_t razer_attr_read_channel6_led_brightness(struct device *dev, struc
     return razer_attr_read_channel_led_brightness(ARGB_CH_6_LED, dev, attr, buf);
 }
 
+/* -------------------------------------------------------------------------
+ * Mouse Dock Pro receiver (PID 0x00A4) - mouse passthrough sysfs attributes
+ * All commands use transaction_id 0x1F to address the docked mouse.
+ * ------------------------------------------------------------------------- */
+
+static ssize_t razer_attr_read_mouse_device_serial(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    char serial_string[23];
+
+    request = razer_chroma_standard_get_serial();
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+    strncpy(&serial_string[0], &response.arguments[0], 22);
+    serial_string[22] = '\0';
+
+    return sprintf(buf, "%s\n", &serial_string[0]);
+}
+
+static ssize_t razer_attr_read_mouse_device_type(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    return sprintf(buf, "Razer Basilisk V3 Pro 35K\n");
+}
+
+static ssize_t razer_attr_read_charge_level(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_misc_get_battery_level();
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return sprintf(buf, "%d\n", response.arguments[1]);
+}
+
+static ssize_t razer_attr_read_charge_status(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_misc_get_charging_status();
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return sprintf(buf, "%d\n", response.arguments[1]);
+}
+
+static ssize_t razer_attr_read_poll_rate(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    unsigned short polling_rate = 0;
+
+    request = razer_chroma_misc_get_polling_rate();
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    switch (response.arguments[0]) {
+    case 0x01:
+        polling_rate = 1000;
+        break;
+    case 0x02:
+        polling_rate = 500;
+        break;
+    case 0x08:
+        polling_rate = 125;
+        break;
+    }
+
+    return sprintf(buf, "%d\n", polling_rate);
+}
+
+static ssize_t razer_attr_write_poll_rate(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    unsigned short polling_rate = (unsigned short)simple_strtoul(buf, NULL, 10);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_misc_set_polling_rate(polling_rate);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_read_dpi(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    unsigned short dpi_x;
+    unsigned short dpi_y;
+
+    request = razer_chroma_misc_get_dpi_xy(NOSTORE);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    dpi_x = (response.arguments[1] << 8) | (response.arguments[2] & 0xFF);
+    dpi_y = (response.arguments[3] << 8) | (response.arguments[4] & 0xFF);
+
+    return sprintf(buf, "%u:%u\n", dpi_x, dpi_y);
+}
+
+static ssize_t razer_attr_write_dpi(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    unsigned short dpi_x;
+    unsigned short dpi_y;
+
+    if (count != 2 && count != 4) {
+        printk(KERN_WARNING "razeraccessory: DPI requires 2 bytes or 4 bytes\n");
+        return -EINVAL;
+    }
+
+    if (count == 2) {
+        dpi_x = (buf[0] << 8) | (buf[1] & 0xFF);
+        request = razer_chroma_misc_set_dpi_xy(NOSTORE, dpi_x, dpi_x);
+    } else {
+        dpi_x = (buf[0] << 8) | (buf[1] & 0xFF);
+        dpi_y = (buf[2] << 8) | (buf[3] & 0xFF);
+        request = razer_chroma_misc_set_dpi_xy(NOSTORE, dpi_x, dpi_y);
+    }
+
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_read_dpi_stages(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    unsigned char stages_count;
+    ssize_t count;
+    unsigned int i;
+    unsigned char *args;
+
+    request = razer_chroma_misc_get_dpi_stages(VARSTORE);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    stages_count = response.arguments[2];
+    buf[0] = response.arguments[1];
+    count = 1;
+    args = response.arguments + 4;
+    for (i = 0; i < stages_count; i++) {
+        if (args + 4 > response.arguments + response.data_size)
+            break;
+        memcpy(buf + count, args, 4);
+        count += 4;
+        args += 7;
+    }
+
+    return count;
+}
+
+static ssize_t razer_attr_write_dpi_stages(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    unsigned short dpi[2 * 5] = {0};
+    unsigned char stages_count = 0;
+    unsigned char active_stage;
+    size_t remaining = count;
+
+    if (remaining < 5) {
+        printk(KERN_ALERT "razeraccessory: At least one DPI stage expected\n");
+        return -EINVAL;
+    }
+
+    active_stage = buf[0];
+    remaining++;
+    buf++;
+
+    if (active_stage < 1) {
+        printk(KERN_ALERT "razeraccessory: Invalid active DPI stage: %u < 1\n", active_stage);
+        return -EINVAL;
+    }
+
+    while (stages_count < 5 && remaining >= 4) {
+        dpi[stages_count * 2]     = (buf[0] << 8) | (buf[1] & 0xFF);
+        dpi[stages_count * 2 + 1] = (buf[2] << 8) | (buf[3] & 0xFF);
+        stages_count += 1;
+        buf += 4;
+        remaining -= 4;
+    }
+
+    if (active_stage > stages_count) {
+        printk(KERN_ALERT "razeraccessory: Invalid active DPI stage: %u > %u\n", active_stage, stages_count);
+        return -EINVAL;
+    }
+
+    request = razer_chroma_misc_set_dpi_stages(VARSTORE, stages_count, active_stage, dpi);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_read_device_idle_time(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    unsigned short idle_time;
+
+    request = razer_chroma_misc_get_idle_time();
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    idle_time = (response.arguments[0] << 8) | (response.arguments[1] & 0xFF);
+    return sprintf(buf, "%u\n", idle_time);
+}
+
+static ssize_t razer_attr_write_device_idle_time(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    unsigned short idle_time = (unsigned short)simple_strtoul(buf, NULL, 10);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_misc_set_idle_time(idle_time);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_read_charge_low_threshold(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_misc_get_low_battery_threshold();
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return sprintf(buf, "%d\n", response.arguments[0]);
+}
+
+static ssize_t razer_attr_write_charge_low_threshold(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    unsigned char threshold = (unsigned char)simple_strtoul(buf, NULL, 10);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_misc_set_low_battery_threshold(threshold);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_read_scroll_mode(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_misc_get_scroll_mode();
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return sprintf(buf, "%d\n", response.arguments[1]);
+}
+
+static ssize_t razer_attr_write_scroll_mode(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    unsigned int scroll_mode;
+
+    if (kstrtouint(buf, 0, &scroll_mode) < 0 || scroll_mode > 1)
+        return -EINVAL;
+
+    request = razer_chroma_misc_set_scroll_mode(scroll_mode);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_read_scroll_acceleration(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_misc_get_scroll_acceleration();
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return sprintf(buf, "%d\n", response.arguments[1]);
+}
+
+static ssize_t razer_attr_write_scroll_acceleration(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    bool acceleration;
+
+    if (kstrtobool(buf, &acceleration) < 0)
+        return -EINVAL;
+
+    request = razer_chroma_misc_set_scroll_acceleration(acceleration);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_read_scroll_smart_reel(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_misc_get_scroll_smart_reel();
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return sprintf(buf, "%d\n", response.arguments[1]);
+}
+
+static ssize_t razer_attr_write_scroll_smart_reel(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    bool smart_reel;
+
+    if (kstrtobool(buf, &smart_reel) < 0)
+        return -EINVAL;
+
+    request = razer_chroma_misc_set_scroll_smart_reel(smart_reel);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+/* Mouse LED (ZERO_LED / backlight zone) via mouse_ prefix to avoid conflict with dock attrs */
+
+static ssize_t razer_attr_read_mouse_matrix_brightness(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_get_brightness(VARSTORE, ZERO_LED);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return sprintf(buf, "%d\n", response.arguments[2]);
+}
+
+static ssize_t razer_attr_write_mouse_matrix_brightness(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    unsigned char brightness = (unsigned char)simple_strtoul(buf, NULL, 10);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_brightness(VARSTORE, ZERO_LED, brightness);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_mouse_matrix_effect_none(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_effect_none(VARSTORE, ZERO_LED);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_mouse_matrix_effect_spectrum(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_effect_spectrum(VARSTORE, ZERO_LED);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_mouse_matrix_effect_static(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    if (count != 3) {
+        printk(KERN_WARNING "razeraccessory: Static mode only accepts RGB (3byte)\n");
+        return -EINVAL;
+    }
+
+    request = razer_chroma_extended_matrix_effect_static(VARSTORE, ZERO_LED, (struct razer_rgb *)&buf[0]);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_mouse_matrix_effect_wave(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    unsigned char direction = (unsigned char)simple_strtoul(buf, NULL, 10);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_effect_wave(VARSTORE, ZERO_LED, direction);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_mouse_matrix_effect_custom(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_effect_custom_frame(VARSTORE);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_mouse_matrix_custom_frame(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+    size_t offset = 0;
+    unsigned char row_id, start_col, stop_col;
+    size_t row_length;
+
+    while (offset < count) {
+        if (offset + 3 > count) {
+            printk(KERN_ALERT "razeraccessory: Wrong Amount of data provided: Should be ROW_ID, START_COL, STOP_COL, N_RGB\n");
+            return -EINVAL;
+        }
+
+        row_id = buf[offset++];
+        start_col = buf[offset++];
+        stop_col = buf[offset++];
+
+        if (start_col > stop_col) {
+            printk(KERN_ALERT "razeraccessory: Start column (%u) is greater than end column (%u)\n", start_col, stop_col);
+            return -EINVAL;
+        }
+
+        row_length = ((stop_col + 1) - start_col) * 3;
+
+        if (count < offset + row_length) {
+            printk(KERN_ALERT "razeraccessory: Not enough RGB to fill row\n");
+            return -EINVAL;
+        }
+
+        request = razer_chroma_extended_matrix_set_custom_frame(row_id, start_col, stop_col, (unsigned char *)&buf[offset]);
+        request.transaction_id.id = 0x1F;
+
+        razer_send_payload(device, &request, &response);
+
+        offset += row_length;
+    }
+
+    return count;
+}
+
+/* Logo LED (LOGO_LED) - no conflict with dock attrs */
+
+static ssize_t razer_attr_read_logo_led_brightness(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_get_brightness(VARSTORE, LOGO_LED);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return sprintf(buf, "%d\n", response.arguments[2]);
+}
+
+static ssize_t razer_attr_write_logo_led_brightness(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    unsigned char brightness = (unsigned char)simple_strtoul(buf, NULL, 10);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_brightness(VARSTORE, LOGO_LED, brightness);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_logo_matrix_effect_none(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_effect_none(VARSTORE, LOGO_LED);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_logo_matrix_effect_spectrum(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_effect_spectrum(VARSTORE, LOGO_LED);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_logo_matrix_effect_static(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    if (count != 3) {
+        printk(KERN_WARNING "razeraccessory: Static mode only accepts RGB (3byte)\n");
+        return -EINVAL;
+    }
+
+    request = razer_chroma_extended_matrix_effect_static(VARSTORE, LOGO_LED, (struct razer_rgb *)&buf[0]);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_logo_matrix_effect_wave(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    unsigned char direction = (unsigned char)simple_strtoul(buf, NULL, 10);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_effect_wave(VARSTORE, LOGO_LED, direction);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+/* Scroll wheel LED (SCROLL_WHEEL_LED) - no conflict with dock attrs */
+
+static ssize_t razer_attr_read_scroll_led_brightness(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_get_brightness(VARSTORE, SCROLL_WHEEL_LED);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return sprintf(buf, "%d\n", response.arguments[2]);
+}
+
+static ssize_t razer_attr_write_scroll_led_brightness(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    unsigned char brightness = (unsigned char)simple_strtoul(buf, NULL, 10);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_brightness(VARSTORE, SCROLL_WHEEL_LED, brightness);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_scroll_matrix_effect_none(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_effect_none(VARSTORE, SCROLL_WHEEL_LED);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_scroll_matrix_effect_spectrum(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_effect_spectrum(VARSTORE, SCROLL_WHEEL_LED);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_scroll_matrix_effect_static(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    if (count != 3) {
+        printk(KERN_WARNING "razeraccessory: Static mode only accepts RGB (3byte)\n");
+        return -EINVAL;
+    }
+
+    request = razer_chroma_extended_matrix_effect_static(VARSTORE, SCROLL_WHEEL_LED, (struct razer_rgb *)&buf[0]);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
+static ssize_t razer_attr_write_scroll_matrix_effect_wave(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    struct razer_accessory_device *device = dev_get_drvdata(dev);
+    unsigned char direction = (unsigned char)simple_strtoul(buf, NULL, 10);
+    struct razer_report request = {0};
+    struct razer_report response = {0};
+
+    request = razer_chroma_extended_matrix_effect_wave(VARSTORE, SCROLL_WHEEL_LED, direction);
+    request.transaction_id.id = 0x1F;
+
+    razer_send_payload(device, &request, &response);
+
+    return count;
+}
+
 /**
  * Set up the device driver files
 
@@ -2257,6 +2974,37 @@ static DEVICE_ATTR(channel5_led_brightness,                 0660, razer_attr_rea
 static DEVICE_ATTR(channel6_led_brightness,                 0660, razer_attr_read_channel6_led_brightness,        razer_attr_write_channel6_led_brightness);
 
 static DEVICE_ATTR(is_mug_present,                          0440, razer_attr_read_is_mug_present,                 NULL);
+
+/* Mouse Dock Pro receiver - mouse passthrough sysfs attrs */
+static DEVICE_ATTR(mouse_device_serial,          0440, razer_attr_read_mouse_device_serial,         NULL);
+static DEVICE_ATTR(mouse_device_type,            0440, razer_attr_read_mouse_device_type,           NULL);
+static DEVICE_ATTR(dpi,                          0660, razer_attr_read_dpi,                         razer_attr_write_dpi);
+static DEVICE_ATTR(poll_rate,                    0660, razer_attr_read_poll_rate,                   razer_attr_write_poll_rate);
+static DEVICE_ATTR(dpi_stages,                   0660, razer_attr_read_dpi_stages,                  razer_attr_write_dpi_stages);
+static DEVICE_ATTR(charge_level,                 0440, razer_attr_read_charge_level,                NULL);
+static DEVICE_ATTR(charge_status,                0440, razer_attr_read_charge_status,               NULL);
+static DEVICE_ATTR(device_idle_time,             0660, razer_attr_read_device_idle_time,            razer_attr_write_device_idle_time);
+static DEVICE_ATTR(charge_low_threshold,         0660, razer_attr_read_charge_low_threshold,        razer_attr_write_charge_low_threshold);
+static DEVICE_ATTR(scroll_mode,                  0660, razer_attr_read_scroll_mode,                 razer_attr_write_scroll_mode);
+static DEVICE_ATTR(scroll_acceleration,          0660, razer_attr_read_scroll_acceleration,         razer_attr_write_scroll_acceleration);
+static DEVICE_ATTR(scroll_smart_reel,            0660, razer_attr_read_scroll_smart_reel,           razer_attr_write_scroll_smart_reel);
+static DEVICE_ATTR(mouse_matrix_brightness,      0660, razer_attr_read_mouse_matrix_brightness,     razer_attr_write_mouse_matrix_brightness);
+static DEVICE_ATTR(mouse_matrix_effect_none,     0220, NULL,                                        razer_attr_write_mouse_matrix_effect_none);
+static DEVICE_ATTR(mouse_matrix_effect_spectrum, 0220, NULL,                                        razer_attr_write_mouse_matrix_effect_spectrum);
+static DEVICE_ATTR(mouse_matrix_effect_static,   0220, NULL,                                        razer_attr_write_mouse_matrix_effect_static);
+static DEVICE_ATTR(mouse_matrix_effect_wave,     0220, NULL,                                        razer_attr_write_mouse_matrix_effect_wave);
+static DEVICE_ATTR(mouse_matrix_effect_custom,   0220, NULL,                                        razer_attr_write_mouse_matrix_effect_custom);
+static DEVICE_ATTR(mouse_matrix_custom_frame,    0220, NULL,                                        razer_attr_write_mouse_matrix_custom_frame);
+static DEVICE_ATTR(logo_led_brightness,          0660, razer_attr_read_logo_led_brightness,         razer_attr_write_logo_led_brightness);
+static DEVICE_ATTR(logo_matrix_effect_none,      0220, NULL,                                        razer_attr_write_logo_matrix_effect_none);
+static DEVICE_ATTR(logo_matrix_effect_spectrum,  0220, NULL,                                        razer_attr_write_logo_matrix_effect_spectrum);
+static DEVICE_ATTR(logo_matrix_effect_static,    0220, NULL,                                        razer_attr_write_logo_matrix_effect_static);
+static DEVICE_ATTR(logo_matrix_effect_wave,      0220, NULL,                                        razer_attr_write_logo_matrix_effect_wave);
+static DEVICE_ATTR(scroll_led_brightness,        0660, razer_attr_read_scroll_led_brightness,       razer_attr_write_scroll_led_brightness);
+static DEVICE_ATTR(scroll_matrix_effect_none,    0220, NULL,                                        razer_attr_write_scroll_matrix_effect_none);
+static DEVICE_ATTR(scroll_matrix_effect_spectrum,0220, NULL,                                        razer_attr_write_scroll_matrix_effect_spectrum);
+static DEVICE_ATTR(scroll_matrix_effect_static,  0220, NULL,                                        razer_attr_write_scroll_matrix_effect_static);
+static DEVICE_ATTR(scroll_matrix_effect_wave,    0220, NULL,                                        razer_attr_write_scroll_matrix_effect_wave);
 
 static void razer_accessory_init(struct razer_accessory_device *dev, struct usb_interface *intf, struct hid_device *hdev)
 {
@@ -2548,6 +3296,40 @@ static int razer_accessory_probe(struct hid_device *hdev, const struct hid_devic
         }
 
         switch(usb_dev->descriptor.idProduct) {
+        case USB_DEVICE_ID_RAZER_MOUSE_DOCK_PRO:
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_mouse_device_serial);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_mouse_device_type);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_dpi);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_poll_rate);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_dpi_stages);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_charge_level);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_charge_status);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_device_idle_time);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_charge_low_threshold);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_scroll_mode);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_scroll_acceleration);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_scroll_smart_reel);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_mouse_matrix_brightness);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_mouse_matrix_effect_none);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_mouse_matrix_effect_spectrum);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_mouse_matrix_effect_static);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_mouse_matrix_effect_wave);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_mouse_matrix_effect_custom);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_mouse_matrix_custom_frame);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_logo_led_brightness);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_logo_matrix_effect_none);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_logo_matrix_effect_spectrum);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_logo_matrix_effect_static);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_logo_matrix_effect_wave);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_scroll_led_brightness);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_scroll_matrix_effect_none);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_scroll_matrix_effect_spectrum);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_scroll_matrix_effect_static);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_scroll_matrix_effect_wave);
+            break;
+        }
+
+        switch(usb_dev->descriptor.idProduct) {
         case USB_DEVICE_ID_RAZER_KRAKEN_KITTY_EDITION:
         case USB_DEVICE_ID_RAZER_THUNDERBOLT_4_DOCK_CHROMA:
         case USB_DEVICE_ID_RAZER_CORE_X_CHROMA:
@@ -2778,6 +3560,40 @@ static void razer_accessory_disconnect(struct hid_device *hdev)
         case USB_DEVICE_ID_RAZER_CHROMA_MUG:
             device_remove_file(&hdev->dev, &dev_attr_is_mug_present);                    // Is cup present
             device_remove_file(&hdev->dev, &dev_attr_matrix_effect_blinking);            // Blinking effect
+            break;
+        }
+
+        switch(usb_dev->descriptor.idProduct) {
+        case USB_DEVICE_ID_RAZER_MOUSE_DOCK_PRO:
+            device_remove_file(&hdev->dev, &dev_attr_mouse_device_serial);
+            device_remove_file(&hdev->dev, &dev_attr_mouse_device_type);
+            device_remove_file(&hdev->dev, &dev_attr_dpi);
+            device_remove_file(&hdev->dev, &dev_attr_poll_rate);
+            device_remove_file(&hdev->dev, &dev_attr_dpi_stages);
+            device_remove_file(&hdev->dev, &dev_attr_charge_level);
+            device_remove_file(&hdev->dev, &dev_attr_charge_status);
+            device_remove_file(&hdev->dev, &dev_attr_device_idle_time);
+            device_remove_file(&hdev->dev, &dev_attr_charge_low_threshold);
+            device_remove_file(&hdev->dev, &dev_attr_scroll_mode);
+            device_remove_file(&hdev->dev, &dev_attr_scroll_acceleration);
+            device_remove_file(&hdev->dev, &dev_attr_scroll_smart_reel);
+            device_remove_file(&hdev->dev, &dev_attr_mouse_matrix_brightness);
+            device_remove_file(&hdev->dev, &dev_attr_mouse_matrix_effect_none);
+            device_remove_file(&hdev->dev, &dev_attr_mouse_matrix_effect_spectrum);
+            device_remove_file(&hdev->dev, &dev_attr_mouse_matrix_effect_static);
+            device_remove_file(&hdev->dev, &dev_attr_mouse_matrix_effect_wave);
+            device_remove_file(&hdev->dev, &dev_attr_mouse_matrix_effect_custom);
+            device_remove_file(&hdev->dev, &dev_attr_mouse_matrix_custom_frame);
+            device_remove_file(&hdev->dev, &dev_attr_logo_led_brightness);
+            device_remove_file(&hdev->dev, &dev_attr_logo_matrix_effect_none);
+            device_remove_file(&hdev->dev, &dev_attr_logo_matrix_effect_spectrum);
+            device_remove_file(&hdev->dev, &dev_attr_logo_matrix_effect_static);
+            device_remove_file(&hdev->dev, &dev_attr_logo_matrix_effect_wave);
+            device_remove_file(&hdev->dev, &dev_attr_scroll_led_brightness);
+            device_remove_file(&hdev->dev, &dev_attr_scroll_matrix_effect_none);
+            device_remove_file(&hdev->dev, &dev_attr_scroll_matrix_effect_spectrum);
+            device_remove_file(&hdev->dev, &dev_attr_scroll_matrix_effect_static);
+            device_remove_file(&hdev->dev, &dev_attr_scroll_matrix_effect_wave);
             break;
         }
 

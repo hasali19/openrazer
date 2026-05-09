@@ -3,6 +3,7 @@
 """
 Mouse class
 """
+import os
 import re
 from openrazer_daemon.hardware.device_base import RazerDeviceBrightnessSuspend as __RazerDeviceBrightnessSuspend, RazerDevice as __RazerDevice
 
@@ -2132,3 +2133,71 @@ class RazerProClickV2Wireless(RazerProClickV2Wired):
     Class for the Razer Pro Click V2 (Wireless)
     """
     USB_PID = 0x00D1
+
+
+class RazerMouseDockProReceiver(RazerBasiliskV3Pro35KWired):
+    """
+    Razer Basilisk V3 Pro 35K connected wirelessly via Mouse Dock Pro.
+
+    The dock (PID 0x00A4) acts as the USB receiver; mouse commands use
+    transaction_id 0x1F to route through to the docked mouse. This class
+    only matches when a mouse is actually connected (valid mouse_device_serial
+    is present in sysfs).
+    """
+
+    USB_VID = 0x1532
+    USB_PID = 0x00A4  # Mouse Dock Pro PID
+
+    # Remap sysfs filenames that conflict with the dock's own attributes.
+    _SYSFS_PATH_MAP = {
+        'device_type':           'mouse_device_type',
+        'matrix_brightness':     'mouse_matrix_brightness',
+        'matrix_effect_static':  'mouse_matrix_effect_static',
+        'matrix_effect_wave':    'mouse_matrix_effect_wave',
+        'matrix_effect_spectrum': 'mouse_matrix_effect_spectrum',
+        'matrix_effect_none':    'mouse_matrix_effect_none',
+        'matrix_effect_custom':  'mouse_matrix_effect_custom',
+        'matrix_custom_frame':   'mouse_matrix_custom_frame',
+    }
+
+    @classmethod
+    def match(cls, device_id, dev_path):
+        if not super().match(device_id, dev_path):
+            return False
+        # Only instantiate when a mouse is actually docked (non-empty valid serial).
+        try:
+            with open(os.path.join(dev_path, 'mouse_device_serial')) as f:
+                serial = f.read().strip()
+            return bool(re.fullmatch(r'[\dA-Z]+', serial))
+        except OSError:
+            return False
+
+    def get_serial(self):
+        import time
+        if self._serial is None:
+            serial_path = os.path.join(self._device_path, 'mouse_device_serial')
+            count = 0
+            serial = ''
+            while len(serial) == 0:
+                if count >= 5:
+                    break
+                try:
+                    with open(serial_path) as f:
+                        serial = f.read().strip()
+                except (PermissionError, OSError) as err:
+                    self.logger.warning('getting mouse serial: %s', err)
+                    serial = ''
+                count += 1
+                if not serial:
+                    time.sleep(0.1)
+            if not re.fullmatch(r'[\dA-Z]+', serial):
+                self.logger.warning("Invalid mouse serial, using a generated one.")
+                vid, pid = self.get_vid_pid()
+                idx = self._unknown_serial_counter.get((vid, pid), 0)
+                self._unknown_serial_counter[(vid, pid)] = idx + 1
+                serial = 'UNKNOWN_{0:04X}{1:04X}_{2:04d}M'.format(vid, pid, idx)
+            self._serial = serial
+        return self._serial
+
+    def get_driver_path(self, driver_filename):
+        return os.path.join(self._device_path, self._SYSFS_PATH_MAP.get(driver_filename, driver_filename))
